@@ -1,13 +1,19 @@
 name: fork-release
-# For a fork of fursonek/smooth. Every day, and when asked: take the newest upstream release, merge it into main, test it,
-# build it so that it updates itself from THIS repository, and publish it here. A merge that does not go through
-# opens an issue and publishes nothing.
+# For a fork of fursonek/smooth. With every commit to main, every day, and when asked: take the newest upstream release,
+# merge it into main, test it, build it so that it updates itself from THIS repository, and publish it here. A merge
+# that does not go through opens an issue and publishes nothing.
+#
+# The version of a release is the version of upstream and, after it, the number of commits of the fork on top of that
+# release: 0.6.0.3 is upstream 0.6.0 with three commits of the fork. It grows with every commit and starts again when
+# upstream publishes a new version, which is always the higher one. Smooth reads the fourth number (SMOOTH_FORK_BUILD).
 #
 # Needs one secret, SYNC_TOKEN: a personal access token that may push to this repository, including its workflow files
 # (upstream changes them now and then, and the built-in token is not allowed to push those).
 #
-# Releases of the fork are tagged 1.2.3, without the v, so that they never meet the v1.2.3 tags copied from upstream.
+# Releases of the fork are tagged 1.2.3.4, without the v, so that they never meet the v1.2.3 tags copied from upstream.
 on:
+  push:
+    branches: [main]
   schedule:
     - cron: "17 5 * * *"
   workflow_dispatch:
@@ -31,6 +37,8 @@ jobs:
     outputs:
       publish: ${{ steps.m.outputs.publish }}
       version: ${{ steps.m.outputs.version }}
+      base: ${{ steps.m.outputs.base }}
+      build: ${{ steps.m.outputs.build }}
       upstream: ${{ steps.m.outputs.upstream }}
       sha: ${{ steps.m.outputs.sha }}
     steps:
@@ -59,8 +67,12 @@ jobs:
             fi
             exit 1
           fi
-          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
-          echo "version: $version"
+          base=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          # The commits of the fork on top of that release. A merge adds none of its own: what it brings is upstream's.
+          build=$(git rev-list --count --no-merges "refs/upstream/$tag..HEAD")
+          version=$base
+          if [ "$build" -gt 0 ]; then version="$base.$build"; fi
+          echo "version: $version (upstream $base, $build commits of the fork)"
           if gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "A release $version exists here already."
             echo "publish=false" >> "$GITHUB_OUTPUT"
@@ -71,6 +83,8 @@ jobs:
           {
             echo "publish=true"
             echo "version=$version"
+            echo "base=$base"
+            echo "build=$build"
             echo "upstream=$tag"
             echo "sha=$(git rev-parse HEAD)"
           } >> "$GITHUB_OUTPUT"
@@ -87,6 +101,8 @@ jobs:
         shell: bash
     env:
       VERSION: ${{ needs.merge.outputs.version }}
+      BASE: ${{ needs.merge.outputs.base }}
+      BUILD: ${{ needs.merge.outputs.build }}
       UPSTREAM_TAG: ${{ needs.merge.outputs.upstream }}
     steps:
       - uses: actions/checkout@v4
@@ -94,20 +110,21 @@ jobs:
           ref: ${{ needs.merge.outputs.sha }}
           persist-credentials: false
       - run: rustup update stable --no-self-update && rustup default stable
-      # The tests know the address of upstream, so they run without SMOOTH_REPO.
+      # The tests know the address and the version of upstream, so they run without SMOOTH_REPO and SMOOTH_FORK_BUILD.
       - run: cargo test --workspace --locked
       - name: Build, looking for updates in this repository
         env:
           SMOOTH_REPO: ${{ github.repository }}
+          SMOOTH_FORK_BUILD: ${{ needs.merge.outputs.build }}
         run: cargo build --release --locked -p smooth-shell
       - name: It says what it should
         run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth $VERSION"
       - name: Notes and sums
         run: |
           mkdir out
-          awk -v v="$VERSION" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
+          awk -v v="$BASE" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
           {
-            echo "Fork build, with what upstream $UPSTREAM_TAG has and a GPU island and an option to centre Start."
+            echo "Fork build $BUILD of upstream $UPSTREAM_TAG."
             echo
             cat notes.md
           } > out/notes.md
