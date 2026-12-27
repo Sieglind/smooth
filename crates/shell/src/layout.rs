@@ -40,12 +40,13 @@ pub fn islands(st: &State, sh: &Shared, ctx: &mut Ctx, grown: Option<(Island, (f
     }
     // At the end of the row, the button for the desktop goes to the corner, where Windows has its own. The rest stays in the middle.
     let corner = items.pop_if(|i| i.kind == Island::ShowDesktop).map(|i| Placed { kind: i.kind, x: (ctx.w - MARGIN - i.w).floor(), w: i.w });
-    let mut placed = row(&items, ctx.w, GAP);
+    let centre = st.cfg.bar.floating_panels && st.cfg.bar.start_centered;
+    let mut placed = apps_in_the_middle(row(&items, ctx.w, GAP), ctx.w, centre);
     let corner = corner.filter(|c| {
         let room = placed.last().is_none_or(|p| p.x + p.w + GAP <= c.x);
         if !room {
             items.push(Item { kind: c.kind, w: c.w });
-            placed = row(&items, ctx.w, GAP);
+            placed = apps_in_the_middle(row(&items, ctx.w, GAP), ctx.w, centre);
         }
         room
     });
@@ -87,6 +88,23 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     rect(x, y, w, h)
 }
 
+/// With `on`, the whole row slides sideways until the apps are in the middle of the screen, as far as the row still
+/// fits between the margins. Otherwise the row stays centred as a whole.
+fn apps_in_the_middle(mut placed: Vec<Placed<Island>>, width: f32, on: bool) -> Vec<Placed<Island>> {
+    let (Some(apps), Some(first), Some(last)) = (placed.iter().find(|p| p.kind == Island::Apps).copied(), placed.first().copied(), placed.last().copied()) else {
+        return placed;
+    };
+    let (least, most) = (MARGIN - first.x, width - MARGIN - (last.x + last.w));
+    if !on || least > most {
+        return placed;
+    }
+    let shift = (width / 2.0 - (apps.x + apps.w / 2.0)).round().clamp(least, most);
+    for p in &mut placed {
+        p.x += shift;
+    }
+    placed
+}
+
 /// `from`, moved sideways so that it sits in the middle of the screen: a panel opened from it is centred too.
 pub fn centred(ctx: Ctx, from: Rect) -> Rect {
     rect(ctx.w / 2.0 - from.w / 2.0, from.y, from.w, from.h)
@@ -122,6 +140,32 @@ mod tests {
     }
     fn shared() -> Shared {
         Gfx::fonts().unwrap()
+    }
+    #[test]
+    fn the_apps_can_be_put_in_the_middle() {
+        let item = |kind, w| Item { kind, w };
+        let items = [item(Island::Disk, 100.0), item(Island::Memory, 100.0), item(Island::Pill, 80.0), item(Island::Apps, 200.0), item(Island::Ai, 40.0)];
+        let plain = row(&items, 1000.0, GAP);
+        let apps = |v: &[Placed<Island>]| v.iter().find(|p| p.kind == Island::Apps).map(|p| p.x + p.w / 2.0).unwrap();
+        assert_ne!(apps(&plain), 500.0);
+        assert_eq!(spans(&plain), spans(&apps_in_the_middle(plain.clone(), 1000.0, false)), "off: nothing moves");
+        let moved = apps_in_the_middle(plain.clone(), 1000.0, true);
+        assert_eq!(apps(&moved), 500.0);
+        // The row keeps its shape.
+        let gaps = |v: &[Placed<Island>]| v.windows(2).map(|w| w[1].x - w[0].x).collect::<Vec<_>>();
+        assert_eq!(gaps(&plain), gaps(&moved));
+        // Nothing leaves the screen: with the apps at the far end it goes only as far as the margin allows.
+        let end = [item(Island::Disk, 600.0), item(Island::Apps, 300.0)];
+        let moved = apps_in_the_middle(row(&end, 1000.0, GAP), 1000.0, true);
+        assert!(moved.iter().all(|p| p.x >= MARGIN && p.x + p.w <= 1000.0 - MARGIN));
+        // Without apps, or with a row wider than the screen, nothing changes.
+        let none = row(&[item(Island::Disk, 100.0)], 1000.0, GAP);
+        assert_eq!(apps_in_the_middle(none.clone(), 1000.0, true), none);
+        let wide = row(&[item(Island::Disk, 1200.0), item(Island::Apps, 100.0)], 1000.0, GAP);
+        assert_eq!(apps_in_the_middle(wide.clone(), 1000.0, true), wide);
+    }
+    fn spans(v: &[Placed<Island>]) -> Vec<(f32, f32)> {
+        v.iter().map(|p| (p.x, p.w)).collect()
     }
     #[test]
     fn tray_only_takes_space_for_visible_pins() {

@@ -251,7 +251,7 @@ fn rows(l: &mut List, p: Page) {
             }
             l.toggle(tr("Floating panels"), tr("Open panels without moving the icons on the bar"), cfg.bar.floating_panels, |c| c.bar.floating_panels ^= true);
             if cfg.bar.floating_panels {
-                l.toggle(tr("Centre Start"), tr("Open Start in the middle of the screen"), cfg.bar.start_centered, |c| c.bar.start_centered ^= true);
+                l.toggle(tr("Centre Start"), tr("Centre the apps and open Start above them"), cfg.bar.start_centered, |c| c.bar.start_centered ^= true);
             }
             l.pick(
                 tr("Hide by itself"),
