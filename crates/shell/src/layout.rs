@@ -87,6 +87,11 @@ pub fn popover(st: &State, ctx: Ctx, from: Rect, size: (f32, f32)) -> Rect {
     rect(x, y, w, h)
 }
 
+/// `from`, moved sideways so that it sits in the middle of the screen: a panel opened from it is centred too.
+pub fn centred(ctx: Ctx, from: Rect) -> Rect {
+    rect(ctx.w / 2.0 - from.w / 2.0, from.y, from.w, from.h)
+}
+
 /// A panel of size `s` that floats next to `from`, away from the edge.
 pub fn above(st: &State, ctx: Ctx, from: Rect, s: (f32, f32), gap: f32) -> Rect {
     let x = (from.cx() - s.0 / 2.0).clamp(MARGIN, (ctx.w - s.0 - MARGIN).max(MARGIN));

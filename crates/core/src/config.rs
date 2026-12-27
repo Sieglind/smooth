@@ -97,6 +97,7 @@ pub enum Island {
     Apps,
     Memory,
     Cpu,
+    Gpu,
     Disk,
     Network,
     Ai,
@@ -114,6 +115,7 @@ impl Island {
         Island::Apps,
         Island::Memory,
         Island::Cpu,
+        Island::Gpu,
         Island::Disk,
         Island::Network,
         Island::Ai,
@@ -190,6 +192,8 @@ pub struct Bar {
     pub apps_on: AppsOn,
     /// Open panels beside the bar without moving its islands.
     pub floating_panels: bool,
+    /// Open Start in the middle of the screen. Only with floating panels.
+    pub start_centered: bool,
     pub hide: Hide,
     /// Only while the bar never hides.
     pub reserve_space: bool,
@@ -344,6 +348,7 @@ impl Default for Bar {
             all_screens: true,
             apps_on: AppsOn::Everywhere,
             floating_panels: false,
+            start_centered: false,
             hide: Hide::Never,
             reserve_space: true,
             icon_size: 26.0,
@@ -498,6 +503,8 @@ mod tests {
         c.bar.pins = Some(vec!["a".into()]);
         assert!(!Config::parse("[bar]\nall_screens = false").bar.floating_panels);
         c.bar.floating_panels = true;
+        assert!(!Config::parse("[bar]\nfloating_panels = true").bar.start_centered);
+        c.bar.start_centered = true;
         assert!(!c.bar.order.contains(&Island::ShowDesktop));
         c.bar.order.push(Island::ShowDesktop);
         assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);

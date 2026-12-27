@@ -7,6 +7,7 @@ use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Ioctl::*;
+use windows::Win32::System::Performance::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::SystemInformation::*;
 use windows::Win32::System::Threading::*;
@@ -31,6 +32,8 @@ pub struct Stats {
     /// Bytes per second.
     pub down: f64,
     pub up: f64,
+    /// 0–1. Only measured when asked for with `Sampler::gpu`.
+    pub gpu: f32,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Process {
@@ -49,6 +52,77 @@ pub struct Sampler {
     per_process: HashMap<u32, (u64, u64)>,
     process_total: u64,
     top_at: Option<Instant>,
+    gpu: Option<Gpu>,
+    /// Whether opening the counters has been tried, so that a computer without them is not asked again and again.
+    gpu_tried: bool,
+}
+
+/// The load of the graphics card, read the way Task Manager reads it: from the performance counters of its engines.
+struct Gpu {
+    query: PDH_HQUERY,
+    counter: PDH_HCOUNTER,
+}
+impl Gpu {
+    fn open() -> Option<Gpu> {
+        unsafe {
+            let mut query = PDH_HQUERY::default();
+            if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
+                return None;
+            }
+            let mut counter = PDH_HCOUNTER::default();
+            if PdhAddEnglishCounterW(query, w!(r"\GPU Engine(*)\Utilization Percentage"), 0, &mut counter) != 0 {
+                let _ = PdhCloseQuery(query);
+                return None;
+            }
+            // A rate needs two looks; this is the first.
+            let _ = PdhCollectQueryData(query);
+            Some(Gpu { query, counter })
+        }
+    }
+    /// 0–1, or `None` if Windows has nothing to say.
+    fn read(&self) -> Option<f32> {
+        unsafe {
+            if PdhCollectQueryData(self.query) != 0 {
+                return None;
+            }
+            let (mut size, mut count) = (0u32, 0u32);
+            // The first call only says how much room the answer needs.
+            PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, None);
+            if size == 0 {
+                return None;
+            }
+            // u64s, so that the items start where they must.
+            let mut room = vec![0u64; (size as usize).div_ceil(8)];
+            let items = room.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
+            if PdhGetFormattedCounterArrayW(self.counter, PDH_FMT_DOUBLE, &mut size, &mut count, Some(items)) != 0 {
+                return None;
+            }
+            let list = std::slice::from_raw_parts(items, count as usize);
+            // 0: valid, 1: new data.
+            let rows = list.iter().filter(|i| i.FmtValue.CStatus <= 1).map(|i| (i.szName.to_string().unwrap_or_default(), i.FmtValue.Anonymous.doubleValue));
+            Some(gpu_load(rows))
+        }
+    }
+}
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PdhCloseQuery(self.query);
+        }
+    }
+}
+
+/// Counters are named like `pid_4242_luid_0x00000000_0x0000A1B2_phys_0_eng_0_engtype_3D`, one for each program, engine
+/// and card. A card is as busy as its busiest kind of engine (3D, video, copy …) with all programs together, and the
+/// computer as busy as its busiest card.
+fn gpu_load(rows: impl IntoIterator<Item = (String, f64)>) -> f32 {
+    let mut sums: HashMap<(String, String), f64> = HashMap::new();
+    for (name, v) in rows {
+        let Some((_, kind)) = name.split_once("_engtype_") else { continue };
+        let luid = name.split_once("_luid_").map_or("", |(_, r)| r.split("_phys_").next().unwrap_or(""));
+        *sums.entry((luid.to_string(), kind.to_string())).or_default() += v.max(0.0);
+    }
+    (sums.values().copied().fold(0.0, f64::max) / 100.0).clamp(0.0, 1.0) as f32
 }
 
 fn ft(t: FILETIME) -> u64 {
@@ -87,7 +161,22 @@ impl Sampler {
         } else {
             self.drives.clear();
         }
-        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up }
+        Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up, gpu: 0.0 }
+    }
+
+    /// The load of the graphics card, 0–1. Without `wanted` the counters are closed again. The first look after
+    /// opening them has nothing to compare with and says 0.
+    pub fn gpu(&mut self, wanted: bool) -> f32 {
+        if !wanted {
+            self.gpu = None;
+            self.gpu_tried = false;
+            return 0.0;
+        }
+        if self.gpu.is_none() && !self.gpu_tried {
+            self.gpu_tried = true;
+            self.gpu = Gpu::open();
+        }
+        self.gpu.as_ref().and_then(Gpu::read).unwrap_or(0.0)
     }
 
     /// Partitions of one drive share its activity, as in Task Manager.
@@ -256,6 +345,29 @@ mod tests {
         assert!(s.per_process.is_empty());
         assert_eq!(s.process_total, 0);
         assert!(s.top_at.is_none());
+    }
+    #[test]
+    fn a_card_is_as_busy_as_its_busiest_engine() {
+        let row = |luid: &str, kind: &str, v: f64| (format!("pid_1_luid_0x00000000_{luid}_phys_0_eng_0_engtype_{kind}"), v);
+        // Programs add up within one kind of engine; kinds do not add up.
+        let rows = [row("0xA", "3D", 30.0), row("0xA", "3D", 25.0), row("0xA", "VideoDecode", 40.0), row("0xA", "Copy", 2.0)];
+        assert!((gpu_load(rows) - 0.55).abs() < 1e-6);
+        // Two cards: the busier one counts, not their sum.
+        let rows = [row("0xA", "3D", 10.0), row("0xB", "3D", 70.0)];
+        assert!((gpu_load(rows) - 0.70).abs() < 1e-6);
+    }
+    #[test]
+    fn gpu_load_is_never_off_the_scale() {
+        assert_eq!(gpu_load([]), 0.0);
+        assert_eq!(gpu_load([("something else".to_string(), 50.0)]), 0.0);
+        assert_eq!(gpu_load([("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D".to_string(), 180.0)]), 1.0);
+        assert_eq!(gpu_load([("pid_1_luid_0x0_0x1_phys_0_eng_0_engtype_3D".to_string(), -5.0)]), 0.0);
+    }
+    #[test]
+    fn gpu_counters_are_closed_when_not_wanted() {
+        let mut s = Sampler { gpu_tried: true, ..Default::default() };
+        assert_eq!(s.gpu(false), 0.0);
+        assert!(!s.gpu_tried && s.gpu.is_none());
     }
     #[test]
     fn sample_skips_disks_and_clears_drive_history_when_unused() {
