@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
-/// Where releases come from.
-pub const REPO: &str = "fursonek/smooth";
+/// Where releases come from. A fork builds with `SMOOTH_REPO=owner/name` and then updates itself from its own releases.
+pub const REPO: &str = match option_env!("SMOOTH_REPO") {
+    Some(r) => r,
+    None => "fursonek/smooth",
+};
 /// The file of a release that is the program.
 const FILE: &str = "smooth.exe";
 /// Nothing this program has a reason to be bigger than.

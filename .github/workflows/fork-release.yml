@@ -1,0 +1,159 @@
+name: fork-release
+# For a fork of fursonek/smooth. Every day, and when asked: take the newest upstream release, merge it into main, test it,
+# build it so that it updates itself from THIS repository, and publish it here. A merge that does not go through
+# opens an issue and publishes nothing.
+#
+# Needs one secret, SYNC_TOKEN: a personal access token that may push to this repository, including its workflow files
+# (upstream changes them now and then, and the built-in token is not allowed to push those).
+#
+# Releases of the fork are tagged 1.2.3, without the v, so that they never meet the v1.2.3 tags copied from upstream.
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: fursonek/smooth
+
+jobs:
+  # Only git here. Nothing of anybody's is built or run, so the token may stay in the checkout.
+  merge:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    outputs:
+      publish: ${{ steps.m.outputs.publish }}
+      version: ${{ steps.m.outputs.version }}
+      upstream: ${{ steps.m.outputs.upstream }}
+      sha: ${{ steps.m.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+      - name: Merge the newest release of upstream
+        id: m
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          echo "upstream release: $tag"
+          git fetch --no-tags "https://github.com/$UPSTREAM.git" "refs/tags/$tag:refs/upstream/$tag"
+          if ! git merge --no-edit -m "Merge upstream release $tag" "refs/upstream/$tag"; then
+            git merge --abort
+            title="Merging upstream $tag failed"
+            if [ -z "$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[].number')" ]; then
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+                --body "The merge conflicts with changes of this fork. Nothing was published. Merge \`$tag\` into \`main\` by hand and the next run will carry on. Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            fi
+            exit 1
+          fi
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          echo "version: $version"
+          if gh release view "$version" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "A release $version exists here already."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # What is built is what is pushed: the build job fetches this very commit.
+          git push --force origin HEAD:refs/heads/staging
+          {
+            echo "publish=true"
+            echo "version=$version"
+            echo "upstream=$tag"
+            echo "sha=$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+  # Runs code of others (build scripts of libraries): may only read, and holds no token.
+  build:
+    needs: merge
+    if: needs.merge.outputs.publish == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSION: ${{ needs.merge.outputs.version }}
+      UPSTREAM_TAG: ${{ needs.merge.outputs.upstream }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.merge.outputs.sha }}
+          persist-credentials: false
+      - run: rustup update stable --no-self-update && rustup default stable
+      # The tests know the address of upstream, so they run without SMOOTH_REPO.
+      - run: cargo test --workspace --locked
+      - name: Build, looking for updates in this repository
+        env:
+          SMOOTH_REPO: ${{ github.repository }}
+        run: cargo build --release --locked -p smooth-shell
+      - name: It says what it should
+        run: test "$(target/release/smooth.exe --version | tr -d '\r')" = "Smooth $VERSION"
+      - name: Notes and sums
+        run: |
+          mkdir out
+          awk -v v="$VERSION" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
+          {
+            echo "Fork build, with what upstream $UPSTREAM_TAG has and a GPU island and an option to centre Start."
+            echo
+            cat notes.md
+          } > out/notes.md
+          cp target/release/smooth.exe out
+          cd out && sha256sum -t smooth.exe > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: out
+          if-no-files-found: error
+
+  # Only this may write, and it runs nothing but the steps below.
+  publish:
+    needs: [merge, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    env:
+      VERSION: ${{ needs.merge.outputs.version }}
+      SHA: ${{ needs.merge.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.merge.outputs.sha }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: out
+      - run: sha256sum --check --strict SHA256SUMS.txt
+        working-directory: out
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: out/smooth.exe
+      # A fast-forward only: if main has moved since the merge, this fails and the next run tries again.
+      - name: Move main to what was tested
+        run: git push origin "$SHA:refs/heads/main"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$VERSION" out/smooth.exe out/SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "Smooth $VERSION (fork)" --notes-file out/notes.md
+      - name: Remove the staging branch
+        if: always()
+        run: git push origin --delete staging || true
